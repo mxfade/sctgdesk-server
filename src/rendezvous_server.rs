@@ -80,6 +80,143 @@ struct PunchReqEntry { tm: Instant, from_ip: String, to_ip: String, to_id: Strin
 static PUNCH_REQS: Lazy<TokioMutex<Vec<PunchReqEntry>>> = Lazy::new(|| TokioMutex::new(Vec::new()));
 const PUNCH_REQ_DEDUPE_SEC: u64 = 60;
 
+// ---- LOGGED_IN_ONLY：把客户端 token 拿到 API 服务上校验 ----
+/// 单次校验请求的超时（sctg.14 行为：3 秒）
+const LOGGED_IN_ONLY_API_TIMEOUT_MS: u64 = 3000;
+
+static LOGGED_IN_ONLY_CLIENT: Lazy<Client> = Lazy::new(|| {
+    let mut builder = Client::builder()
+        .timeout(Duration::from_millis(LOGGED_IN_ONLY_API_TIMEOUT_MS))
+        // 校验请求必须直连：http_proxy/HTTP_PROXY 环境变量会把 127.0.0.1 也丢给代理，导致假“不可达”
+        .no_proxy();
+    if env_flag("API_SERVER_INSECURE") {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    builder.build().unwrap_or_default()
+});
+/// 上次校验成功的 API 基地址，命中后优先使用，避免每次都逐个试死地址
+static LOGGED_IN_ONLY_API_BASE: Lazy<std::sync::Mutex<Option<String>>> =
+    Lazy::new(|| std::sync::Mutex::new(None));
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| v.trim().eq_ignore_ascii_case("Y"))
+        .unwrap_or(false)
+}
+
+/// 归一化成 `scheme://host[:port]`，`API_SERVER` 没写 scheme 时补 `http://`
+fn normalize_api_base(raw: &str) -> String {
+    let s = raw.trim().trim_end_matches('/');
+    if s.is_empty() {
+        return String::new();
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        s.to_string()
+    } else {
+        format!("http://{s}")
+    }
+}
+
+fn api_base_port(base: &str) -> Option<u16> {
+    let rest = base.split_once("://").map(|(_, r)| r).unwrap_or(base);
+    let host_port = rest.split('/').next().unwrap_or(rest);
+    let (_, port) = host_port.rsplit_once(':')?;
+    port.parse::<u16>().ok()
+}
+
+/// 校验顺序：回环 IPv4 → 回环 IPv6 → `API_SERVER` 里配置的地址。
+/// hbbs 与管理台同机部署时，回环最稳，能绕开 DNS 解析失败、域名回环 NAT 不生效这类假“不可达”。
+fn logged_in_only_api_candidates() -> Vec<String> {
+    let configured = std::env::var("API_SERVER")
+        .ok()
+        .map(|v| normalize_api_base(&v))
+        .filter(|v| !v.is_empty());
+    let port = configured
+        .as_deref()
+        .and_then(api_base_port)
+        .or_else(|| {
+            std::env::var("API_PORT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u16>().ok())
+        })
+        .unwrap_or(21114);
+    let mut out = vec![
+        format!("http://127.0.0.1:{port}"),
+        format!("http://[::1]:{port}"),
+    ];
+    if let Some(base) = configured {
+        out.push(base);
+    }
+    let mut dedup: Vec<String> = Vec::new();
+    for b in out {
+        if !dedup.contains(&b) {
+            dedup.push(b);
+        }
+    }
+    dedup
+}
+
+enum LoginVerify {
+    Ok,
+    /// 网络通、但 API 明确拒绝了这个 token（会话失效 / token 非法）
+    Unauthorized(u16),
+    Unreachable(String),
+}
+
+async fn verify_login_token(token: &str, id: &str) -> LoginVerify {
+    let mut bases: Vec<String> = Vec::new();
+    if let Ok(guard) = LOGGED_IN_ONLY_API_BASE.lock() {
+        if let Some(cached) = guard.as_ref() {
+            bases.push(cached.clone());
+        }
+    }
+    for b in logged_in_only_api_candidates() {
+        if !bases.contains(&b) {
+            bases.push(b);
+        }
+    }
+    let mut last_err = String::from("no API candidate");
+    for base in bases {
+        let url = format!("{base}/api/currentUser");
+        match LOGGED_IN_ONLY_CLIENT
+            .post(&url)
+            .bearer_auth(token)
+            .json(&json!({ "id": id, "uuid": "uuid" }))
+            .send()
+            .await
+        {
+            Ok(res) => {
+                let status = res.status();
+                if status.is_success() {
+                    if let Ok(mut guard) = LOGGED_IN_ONLY_API_BASE.lock() {
+                        *guard = Some(base);
+                    }
+                    log::debug!("logged-in-only: token verified via {}", url);
+                    return LoginVerify::Ok;
+                }
+                // sctg.14 行为：非 2xx 一律视为登录态不可用
+                log::debug!("logged-in-only: {} answered {}", url, status);
+                if status != reqwest::StatusCode::UNAUTHORIZED
+                    && status != reqwest::StatusCode::FORBIDDEN
+                {
+                    if let Ok(mut guard) = LOGGED_IN_ONLY_API_BASE.lock() {
+                        if guard.as_deref() != Some(base.as_str()) {
+                            *guard = None;
+                        }
+                    }
+                }
+                return LoginVerify::Unauthorized(status.as_u16());
+            }
+            Err(err) => {
+                last_err = format!("{url}: {err:?}");
+                log::warn!("logged-in-only: cannot reach API at {}: {:?}", url, err);
+            }
+        }
+    }
+    LoginVerify::Unreachable(last_err)
+}
+
 #[derive(Clone)]
 struct Inner {
     serial: i32,
@@ -676,6 +813,7 @@ impl RendezvousServer {
                 );
             }
         }
+        // sctg.14 行为：仅在需要重新登记 pk 时才向客户端要 RegisterPk
         if changed {
             self.pm.update_pk(id, peer, addr, rk.uuid, rk.pk, ip).await;
         }
@@ -818,52 +956,46 @@ impl RendezvousServer {
         }
         // For limiting abuse, only allow logged in users to punch hole
         // if LOGGED_IN_ONLY=Y is set in env or --logged-in-only is passed
-        if std::env::var("LOGGED_IN_ONLY")
-            .unwrap_or_default()
-            .to_uppercase()
-            == "Y"
-        {
+        if env_flag("LOGGED_IN_ONLY") {
             let mut msg_out = RendezvousMessage::new();
-            if !ph.token.is_empty() {
-                let api_server = std::env::var("API_SERVER").unwrap_or_else(|_| "http://127.0.0.1:21114".to_string());
-                let api_url = api_server + "/api/currentUser";
-                // Without an answer the client would wait forever for a punch hole response.
-                let client = Client::builder().timeout(Duration::from_secs(5)).build()?;
-                let res = match client.post(&api_url)
-                    .bearer_auth(ph.token)
-                    .json(&json!({ "id": ph.id, "uuid": "uuid" }))
-                    .send()
-                    .await
-                {
-                    Ok(res) => res,
-                    Err(err) => {
-                        log::error!("logged-in-only: cannot reach the API server at {}: {}", api_url, err);
-                        msg_out.set_punch_hole_response(PunchHoleResponse {
-                            other_failure: String::from("The connection is not allowed. The login server is unreachable."),
-                            ..Default::default()
-                        });
-                        return Ok((msg_out, None));
-                    }
-                };
-                if res.status().is_success() {
-                    match res.json::<serde_json::Value>().await {
-                        Ok(response_body) => log::debug!("Username: {}", response_body["name"]),
-                        Err(err) => log::debug!("logged-in-only: unreadable answer of the API server: {}", err),
-                    }
-                } else {
-                    log::debug!("Error: {}", res.status());
+            if ph.token.is_empty() {
+                log::info!("logged-in-only: reject {} ({}) - client sent no token", ph.id, addr);
+                msg_out.set_punch_hole_response(PunchHoleResponse {
+                    other_failure: String::from(
+                        "连接被拒绝：本机尚未登录账号。服务器已开启“仅登录用户可远程控制”，请先登录账号后再发起远程连接。",
+                    ),
+                    ..Default::default()
+                });
+                return Ok((msg_out, None));
+            }
+            match verify_login_token(&ph.token, &ph.id).await {
+                LoginVerify::Ok => {}
+                LoginVerify::Unauthorized(status) => {
+                    log::info!(
+                        "logged-in-only: reject {} ({}) - API answered {}",
+                        ph.id, addr, status
+                    );
                     msg_out.set_punch_hole_response(PunchHoleResponse {
-                        other_failure: String::from("The connection is not allowed. Your session expired."),
+                        other_failure: String::from(
+                            "连接被拒绝：登录状态已失效，请重新登录后再发起远程连接。",
+                        ),
                         ..Default::default()
                     });
                     return Ok((msg_out, None));
                 }
-            } else {
-                msg_out.set_punch_hole_response(PunchHoleResponse {
-                    other_failure: String::from("The connection is not allowed. You have not logged in."),
-                    ..Default::default()
-                });
-                return Ok((msg_out, None));
+                LoginVerify::Unreachable(detail) => {
+                    log::error!(
+                        "logged-in-only: cannot verify login ({}), reject {} ({}); 检查 API_SERVER 指向的地址是否可访问",
+                        detail, ph.id, addr
+                    );
+                    msg_out.set_punch_hole_response(PunchHoleResponse {
+                        other_failure: String::from(
+                            "连接被拒绝：服务器暂时无法校验登录状态（登录服务器不可达），请稍后重试或联系管理员。",
+                        ),
+                        ..Default::default()
+                    });
+                    return Ok((msg_out, None));
+                }
             }
         }
         let id = ph.id;

@@ -140,7 +140,8 @@ fn run_server() -> ResultType<()> {
         , --logged-in-only 'Only allow logged in user to control'
         , --allow-remote-backup 'Lets an administrator download a backup (database, key pair and configuration) with GET /api/backup; can also be set with ALLOW_REMOTE_BACKUP=Y'
         , --windows-service 'Runs hbbs as a Windows service (put it in the binPath of sc.exe create, not for a console)'
-        , --require-kx-v1 'Refuse TCP key exchange version 0 (clients older than the signed key exchange); can also be set with REQUIRE_KX_V1=Y'",
+        , --require-kx-v1 'Refuse TCP key exchange version 0 (clients older than the signed key exchange); can also be set with REQUIRE_KX_V1=Y'
+        , --api 'Also start the embedded API server (21114). Off by default: with an external API (e.g. the .NET rustdesk-api) the port is free; can also be set with ENABLE_API=Y'",
     );
     init_args(&args, "hbbs", "RustDesk ID/Rendezvous Server");
     let port = get_arg_or("port", RENDEZVOUS_PORT.to_string()).parse::<i32>()?;
@@ -151,18 +152,47 @@ fn run_server() -> ResultType<()> {
     let serial: i32 = get_arg("serial").parse().unwrap_or(0);
 
     std::env::set_var("MAIN_PKG_VERSION", env!("CARGO_PKG_VERSION"));
-    let handle = thread::spawn(|| {
-        let rt = rocket::tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let _ = sctgdesk_api_server::ApiState::new_with_db("db_v2.sqlite3").await;
+
+    // The embedded API (Rocket, 21114) is off unless asked for: this fork runs behind an
+    // external API server (the .NET rustdesk-api), which owns that port and the database.
+    let rocket_thread = if api_server_enabled() {
+        let handle = thread::spawn(|| {
+            let rt = rocket::tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let _ = sctgdesk_api_server::ApiState::new_with_db("db_v2.sqlite3").await;
+            });
         });
-    });
-    handle.join().unwrap();
-    let rocket_thread = thread::spawn(|| {
-        let _ = start_rocket();
-    });
+        handle.join().unwrap();
+        Some(thread::spawn(|| {
+            let _ = start_rocket();
+        }))
+    } else {
+        hbb_common::log::info!(
+            "Embedded API server disabled (enable with --api or ENABLE_API=Y); API_SERVER={}",
+            std::env::var("API_SERVER").unwrap_or_else(|_| "<unset>".to_owned())
+        );
+        None
+    };
 
     RendezvousServer::start(port, serial, &get_arg_or("key", "-".to_owned()), rmem)?;
-    let _ = rocket_thread.join();
+    if let Some(rocket_thread) = rocket_thread {
+        let _ = rocket_thread.join();
+    }
     Ok(())
+}
+
+/// `ENABLE_API` (or the `--api` flag, which sets it) turns the embedded API server back on.
+fn api_server_enabled() -> bool {
+    let value = std::env::var("ENABLE_API")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        // init_args() stores the arguments uppercased with '-' in the name
+        .or_else(|| std::env::var("ENABLE-API").ok());
+    match value {
+        Some(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "y" | "yes" | "1" | "true" | "on"
+        ),
+        None => false,
+    }
 }
